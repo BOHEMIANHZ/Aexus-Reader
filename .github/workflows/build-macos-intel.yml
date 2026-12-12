@@ -1,0 +1,103 @@
+
+name: Build Aexus Reader macOS Intel
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15-intel
+
+    env:
+      CI: "true"
+      TAURI_BUNDLER_DMG_IGNORE_CI: "false"
+      MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@v7
+        with:
+          repository: Daijunfan/Aexus-Reader
+          ref: v1.0.2
+          persist-credentials: false
+
+      - name: Check CPU architecture
+        run: |
+          uname -m
+          test "$(uname -m)" = x86_64
+          sw_vers
+          xcodebuild -version
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Download Intel PDFium
+        run: |
+          node scripts/fetch-pdfium.mjs darwin x64 src-tauri/resources/native-pdfium
+          lipo -verify_arch x86_64 src-tauri/resources/native-pdfium/libpdfium.dylib
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+      - name: Build Intel DMG
+        run: |
+          npx --no-install tauri build \
+            --target x86_64-apple-darwin \
+            --bundles dmg --ci
+        env:
+          AEXUS_PDFIUM_PATH: ${{ github.workspace }}/src-tauri/resources/native-pdfium
+
+      - name: Prepare installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p output
+          cp target/x86_64-apple-darwin/release/bundle/dmg/*.dmg \
+            output/Aexus-Reader-macOS-x64.dmg
+
+          hdiutil verify output/Aexus-Reader-macOS-x64.dmg
+
+          cd output
+          shasum -a 256 Aexus-Reader-macOS-x64.dmg > SHA256SUMS.txt
+
+      - name: Verify Intel application
+        shell: bash
+        run: |
+          set -euo pipefail
+          mount=$(mktemp -d)
+          hdiutil attach output/Aexus-Reader-macOS-x64.dmg \
+            -mountpoint "$mount" -nobrowse -readonly
+
+          trap 'hdiutil detach "$mount"' EXIT
+
+          app="$mount/Aexus Reader.app"
+
+          for binary in aexus-reader-app aexus-reader aexus-mind; do
+            file "$app/Contents/MacOS/$binary"
+            lipo -verify_arch x86_64 "$app/Contents/MacOS/$binary"
+          done
+
+          lipo -verify_arch x86_64 \
+            "$app/Contents/Resources/resources/pdfium/libpdfium.dylib"
+
+          codesign --verify --deep --strict "$app"
+
+      - name: Upload Intel installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: Aexus-Reader-macOS-x64
+          path: output/
+          retention-days: 3
+          if-no-files-found: error
