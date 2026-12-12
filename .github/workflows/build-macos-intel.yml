@@ -30,16 +30,24 @@ jobs:
           test "$(uname -m)" = x86_64
           sw_vers
           xcodebuild -version
+          df -h
 
       - name: Setup Node.js
         uses: actions/setup-node@v6
         with:
           node-version: "22"
+          cache: npm
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@1.95.0
         with:
           targets: x86_64-apple-darwin
+
+      - name: Restore Rust build cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: aexus-macos-intel
+          cache-on-failure: true
 
       - name: Install dependencies
         run: npm ci
@@ -53,6 +61,43 @@ jobs:
           lipo src-tauri/resources/native-pdfium/libpdfium.dylib -verify_arch x86_64
         env:
           GH_TOKEN: ${{ github.token }}
+
+      - name: Fix Intel code signing
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          cat >> scripts/stage-macos.mjs <<'EOF'
+
+          // Sign nested Intel binaries before Tauri signs the outer app.
+          for (const binary of [
+            path.join(dest, "aexus-reader"),
+            path.join(dest, "aexus-mind"),
+            path.join(runtime, "libpdfium.dylib"),
+          ]) {
+            console.log("Signing nested binary:", binary);
+
+            execFileSync("lipo", [
+              binary, "-verify_arch", "x86_64"
+            ], { stdio: "inherit" });
+
+            execFileSync("codesign", [
+              "--force",
+              "--sign", "-",
+              "--timestamp=none",
+              binary
+            ], { stdio: "inherit" });
+
+            execFileSync("codesign", [
+              "--verify",
+              "--strict",
+              "--verbose=2",
+              binary
+            ], { stdio: "inherit" });
+          }
+          EOF
+
+          echo "Intel nested code signing fix applied."
 
       - name: Build Intel DMG
         run: |
@@ -86,7 +131,9 @@ jobs:
           mount=$(mktemp -d)
 
           hdiutil attach output/Aexus-Reader-macOS-x64.dmg \
-            -mountpoint "$mount" -nobrowse -readonly
+            -mountpoint "$mount" \
+            -nobrowse \
+            -readonly
 
           trap 'hdiutil detach "$mount"' EXIT
 
@@ -94,15 +141,19 @@ jobs:
 
           for binary in aexus-reader-app aexus-reader aexus-mind; do
             file "$app/Contents/MacOS/$binary"
-            lipo "$app/Contents/MacOS/$binary" -verify_arch x86_64
+
+            lipo "$app/Contents/MacOS/$binary" \
+              -verify_arch x86_64
           done
 
-          file "$app/Contents/Resources/resources/pdfium/libpdfium.dylib"
+          pdfium="$app/Contents/Resources/resources/pdfium/libpdfium.dylib"
 
-          lipo "$app/Contents/Resources/resources/pdfium/libpdfium.dylib" \
-            -verify_arch x86_64
+          file "$pdfium"
+          lipo "$pdfium" -verify_arch x86_64
 
-          codesign --verify --deep --strict "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+          echo "Architecture and code signature verified."
 
       - name: Upload Intel installer
         uses: actions/upload-artifact@v4
