@@ -1,8 +1,15 @@
-
 name: Build Aexus Reader macOS Intel
+
+run-name: "build(intel): build Aexus Reader ${{ inputs.version }}"
 
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Upstream release version (e.g. v1.0.10)"
+        required: true
+        default: "v1.0.10"
+        type: string
 
 permissions:
   contents: read
@@ -15,13 +22,26 @@ jobs:
       CI: "true"
       TAURI_BUNDLER_DMG_IGNORE_CI: "false"
       MACOSX_DEPLOYMENT_TARGET: "14.0"
+      AEXUS_VERSION: ${{ inputs.version }}
 
     steps:
+      - name: Validate version input
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ ! "$AEXUS_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid version: $AEXUS_VERSION"
+            exit 1
+          fi
+
+          echo "Building Aexus Reader $AEXUS_VERSION"
+
       - name: Checkout source code
         uses: actions/checkout@v7
         with:
           repository: Daijunfan/Aexus-Reader
-          ref: v1.0.3
+          ref: ${{ inputs.version }}
           persist-credentials: false
 
       - name: Check CPU architecture
@@ -52,13 +72,52 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      - name: Verify upstream source version
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          actual=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          expected="${AEXUS_VERSION#v}"
+
+          echo "Expected version: $expected"
+          echo "Actual source version: $actual"
+
+          test "$actual" = "$expected"
+
+          git log -1 --oneline
+
+      - name: Disable updater artifact generation
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          node <<'EOF'
+          const fs = require("fs");
+          const file = "src-tauri/tauri.conf.json";
+
+          const config = JSON.parse(
+            fs.readFileSync(file, "utf8")
+          );
+
+          config.bundle.createUpdaterArtifacts = false;
+
+          fs.writeFileSync(
+            file,
+            JSON.stringify(config, null, 2) + "\n"
+          );
+
+          console.log("Updater artifact generation disabled.");
+          EOF
+
       - name: Download Intel PDFium
         run: |
           node scripts/fetch-pdfium.mjs darwin x64 src-tauri/resources/native-pdfium
 
           file src-tauri/resources/native-pdfium/libpdfium.dylib
 
-          lipo src-tauri/resources/native-pdfium/libpdfium.dylib -verify_arch x86_64
+          lipo src-tauri/resources/native-pdfium/libpdfium.dylib \
+            -verify_arch x86_64
         env:
           GH_TOKEN: ${{ github.token }}
 
@@ -114,23 +173,34 @@ jobs:
 
           mkdir -p output
 
-          cp target/x86_64-apple-darwin/release/bundle/dmg/*.dmg \
-            output/Aexus-Reader-macOS-x64.dmg
+          name="Aexus-Reader-${AEXUS_VERSION}-macOS-x64.dmg"
 
-          hdiutil verify output/Aexus-Reader-macOS-x64.dmg
+          shopt -s nullglob
+
+          images=(target/x86_64-apple-darwin/release/bundle/dmg/*.dmg)
+
+          test "${#images[@]}" -eq 1
+
+          cp "${images[0]}" "output/$name"
+
+          hdiutil verify "output/$name"
 
           cd output
 
-          shasum -a 256 Aexus-Reader-macOS-x64.dmg > SHA256SUMS.txt
+          shasum -a 256 "$name" > SHA256SUMS.txt
+
+          cat SHA256SUMS.txt
 
       - name: Verify Intel application
         shell: bash
         run: |
           set -euo pipefail
 
+          name="Aexus-Reader-${AEXUS_VERSION}-macOS-x64.dmg"
+
           mount=$(mktemp -d)
 
-          hdiutil attach output/Aexus-Reader-macOS-x64.dmg \
+          hdiutil attach "output/$name" \
             -mountpoint "$mount" \
             -nobrowse \
             -readonly
@@ -149,16 +219,28 @@ jobs:
           pdfium="$app/Contents/Resources/resources/pdfium/libpdfium.dylib"
 
           file "$pdfium"
+
           lipo "$pdfium" -verify_arch x86_64
 
           codesign --verify --deep --strict --verbose=2 "$app"
 
-          echo "Architecture and code signature verified."
+          actual=$(/usr/libexec/PlistBuddy \
+            -c "Print :CFBundleShortVersionString" \
+            "$app/Contents/Info.plist")
+
+          expected="${AEXUS_VERSION#v}"
+
+          echo "Expected version: $expected"
+          echo "Installed bundle version: $actual"
+
+          test "$actual" = "$expected"
+
+          echo "Version, architecture and code signature verified."
 
       - name: Upload Intel installer
         uses: actions/upload-artifact@v4
         with:
-          name: Aexus-Reader-macOS-x64
+          name: Aexus-Reader-${{ inputs.version }}-macOS-x64
           path: output/
           retention-days: 3
           if-no-files-found: error
